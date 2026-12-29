@@ -110,12 +110,16 @@ func (proxy *localProxyServer) forwardToRemoteProxy(rw http.ResponseWriter, req 
 func (proxy *localProxyServer) pullLatestIPRange(ctx context.Context) error {
     addr := "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest"
     req, _ := http.NewRequestWithContext(ctx, http.MethodGet, addr, nil)
+    req.Header.Set("User-Agent", "curl/8.7.1")
     res, err := proxy.client.Do(req)
     if res != nil {
         defer res.Body.Close()
     }
     if err != nil {
         return err
+    }
+    if res.StatusCode != http.StatusOK {
+        return fmt.Errorf("unexpected status code: %s", res.Status)
     }
 
     reader := bufio.NewReader(res.Body)
