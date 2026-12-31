@@ -17,7 +17,6 @@ import (
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 
-	"github.com/robfig/cron/v3"
 	"github.com/urfave/cli/v2"
 )
 
@@ -207,15 +206,16 @@ func localProxyServerCmdAction(_ *cli.Context) error {
 		return err
 	}
 
-	s := cron.New()
-	s.AddFunc(fmt.Sprintf("@every %dh", localProxyFlags.pullLatestIPDBDurationInHours), func() {
-		log.Printf("start pulling the latest IP database at %s", time.Now())
-		if err := localProxy.pullLatestIPRange(ctx); err != nil {
-			log.Printf("failed to pull the latest IP database: %s, time: %s", err, time.Now())
-		}
-		log.Printf("end pulling the latest IP database at %s", time.Now())
-	})
-	s.Start()
+	fetchedAt, err := localProxy.loadIPDBCache()
+	if err != nil {
+		log.Printf("failed to load IP database cache: %s, using embedded IP database", err)
+	}
+
+	ipDBTTL := time.Duration(localProxyFlags.pullLatestIPDBDurationInHours) * time.Hour
+	if ipDBTTL <= 0 {
+		return errors.New("pull-latest-ipdb-interval-in-hours must be positive")
+	}
+	go localProxy.startIPDBRefreshLoop(ctx, ipDBTTL, fetchedAt)
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)

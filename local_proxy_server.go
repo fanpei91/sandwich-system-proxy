@@ -25,7 +25,19 @@ const (
     directDialTimeout = 2 * time.Second
     firstByteTimeout  = 3 * time.Second
     badDomainTTL      = 30 * time.Minute
+
+    ipDBRefreshCheckInterval    = time.Minute
+    ipDBRefreshRetryInterval    = 10 * time.Minute
+    ipDBRefreshMaxRetryInterval = time.Hour
 )
+
+// nextIPDBRetryDelay 计算拉取失败后的下次重试间隔：10 分钟起步，翻倍，封顶 1 小时。
+func nextIPDBRetryDelay(current time.Duration) time.Duration {
+    if current == 0 {
+        return ipDBRefreshRetryInterval
+    }
+    return min(current*2, ipDBRefreshMaxRetryInterval)
+}
 
 // badDomainCache 记录直连失败的域名。命中的域名不再做 IP 分流判断，直接交给远端代理，由远端解析 DNS。
 type badDomainCache struct {
@@ -256,13 +268,86 @@ func (proxy *localProxyServer) pullLatestIPRange(ctx context.Context) error {
     if len(db) == 0 {
         return errors.New("empty ip range db")
     }
+    if len(db) < 1000 {
+        return fmt.Errorf("too few ip ranges: %d, refuse to replace the current IP database", len(db))
+    }
 
+    proxy.setIPRangeDB(db)
+    proxy.saveIPDBCache(db)
+    return nil
+}
+
+// startIPDBRefreshLoop 每分钟按 wall time 检查一次缓存是否过期，过期就拉取；
+// 失败后短间隔重试并退避。短周期检查可避免睡眠期间定时器停走导致的过期不刷新。
+func (proxy *localProxyServer) startIPDBRefreshLoop(ctx context.Context, interval time.Duration, fetchedAt time.Time) {
+    retryDelay := time.Duration(0)
+    var nextAttempt time.Time // 零值表示可立即尝试
+    for {
+        if ctx.Err() != nil {
+            return
+        }
+        if cacheNeedsRefresh(fetchedAt, interval) && !time.Now().Before(nextAttempt) {
+            if err := proxy.refreshLatestIPRange(ctx); err != nil {
+                retryDelay = nextIPDBRetryDelay(retryDelay)
+                nextAttempt = time.Now().Round(0).Add(retryDelay)
+                log.Printf("retry pulling the latest IP database in %s", retryDelay)
+            } else {
+                fetchedAt = time.Now().Round(0) // 去掉单调时钟读数，确保 TTL 判断用 wall time
+                retryDelay = 0
+                nextAttempt = time.Time{}
+            }
+            continue
+        }
+        timer := time.NewTimer(ipDBRefreshCheckInterval)
+        select {
+        case <-ctx.Done():
+            timer.Stop()
+            return
+        case <-timer.C:
+        }
+    }
+}
+
+func (proxy *localProxyServer) refreshLatestIPRange(ctx context.Context) error {
+    log.Printf("start pulling the latest IP database at %s", time.Now())
+    err := proxy.pullLatestIPRange(ctx)
+    if err != nil {
+        log.Printf("failed to pull the latest IP database: %s, time: %s", err, time.Now())
+    }
+    log.Printf("end pulling the latest IP database at %s", time.Now())
+    return err
+}
+
+func (proxy *localProxyServer) setIPRangeDB(db []*ipRange) {
     proxy.chinaIPRangeDB.Lock()
     defer proxy.chinaIPRangeDB.Unlock()
     proxy.chinaIPRangeDB.db = db
     proxy.chinaIPRangeDB.init()
     sort.Sort(proxy.chinaIPRangeDB)
-    return nil
+}
+
+func (proxy *localProxyServer) loadIPDBCache() (time.Time, error) {
+    path, err := ipDBCachePath()
+    if err != nil {
+        return time.Time{}, err
+    }
+    db, fetchedAt, err := loadIPDBCacheFile(path)
+    if err != nil {
+        return time.Time{}, err
+    }
+    proxy.setIPRangeDB(db)
+    log.Printf("loaded IP database cache %s (%d ranges, fetched at %s)", path, len(db), fetchedAt.Format(time.RFC3339))
+    return fetchedAt, nil
+}
+
+func (proxy *localProxyServer) saveIPDBCache(db []*ipRange) {
+    path, err := ipDBCachePath()
+    if err == nil {
+        err = saveIPDBCacheFile(path, db, time.Now())
+    }
+    if err != nil {
+        log.Printf("failed to save IP database cache: %s", err)
+    }
 }
 
 func transfer(dst io.WriteCloser, src io.ReadCloser) {
