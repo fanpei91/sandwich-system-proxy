@@ -153,6 +153,24 @@ func TestDirectForwardUsesResolvedIP(t *testing.T) {
     require.Equal(t, target, <-gotHost)
 }
 
+func TestRemoteProxyDialFailureReturns503(t *testing.T) {
+    remoteURL, err := url.Parse("http://127.0.0.1:1")
+    require.NoError(t, err)
+
+    local := &localProxyServer{
+        remoteProxyAddr: remoteURL,
+        secretKey:       "k",
+        chinaIPRangeDB:  &iPRangeDB{},
+        dns:             &fakeDNS{ip: net.ParseIP("1.2.3.4")},
+    }
+
+    srv := httptest.NewServer(local)
+    defer srv.Close()
+
+    resp := sendConnect(t, srv.Listener.Addr().String(), "foreign.example.com:443")
+    require.Contains(t, resp, "503")
+}
+
 func TestDNSFailureFallsBackToRemoteProxy(t *testing.T) {
     got := make(chan string, 1)
     remoteAddr := startFakeRemoteProxy(t, got)

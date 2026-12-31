@@ -103,7 +103,6 @@ func (proxy *localProxyServer) forwardToTarget(rw http.ResponseWriter, req *http
 }
 
 func (proxy *localProxyServer) forwardToRemoteProxy(rw http.ResponseWriter, req *http.Request) {
-    client, _, _ := rw.(http.Hijacker).Hijack()
     var remoteProxy net.Conn
     var err error
 
@@ -115,9 +114,12 @@ func (proxy *localProxyServer) forwardToRemoteProxy(rw http.ResponseWriter, req 
         remoteProxy, err = net.Dial("tcp", remoteProxyAddr)
     }
     if err != nil {
+        log.Printf("dial remote proxy %s failed: %v", remoteProxyAddr, err)
+        http.Error(rw, err.Error(), http.StatusServiceUnavailable)
         return
     }
 
+    client, _, _ := rw.(http.Hijacker).Hijack()
     req.Header.Set(headerSecret, proxy.secretKey)
     req.Write(remoteProxy)
 
