@@ -15,16 +15,11 @@ import (
     "sort"
     "strconv"
     "strings"
-    "sync"
     "time"
 )
 
 const (
     headerSecret = "Misha-Secret"
-
-    directDialTimeout = 2 * time.Second
-    firstByteTimeout  = 3 * time.Second
-    badDomainTTL      = 30 * time.Minute
 
     ipDBRefreshCheckInterval    = time.Minute
     ipDBRefreshRetryInterval    = 10 * time.Minute
@@ -39,41 +34,6 @@ func nextIPDBRetryDelay(current time.Duration) time.Duration {
     return min(current*2, ipDBRefreshMaxRetryInterval)
 }
 
-// badDomainCache 记录直连失败的域名。命中的域名不再做 IP 分流判断，直接交给远端代理，由远端解析 DNS。
-type badDomainCache struct {
-    sync.Mutex
-    entries map[string]time.Time
-}
-
-func (c *badDomainCache) contains(host string) bool {
-    c.Lock()
-    defer c.Unlock()
-    expireAt, ok := c.entries[host]
-    if !ok {
-        return false
-    }
-    if time.Now().After(expireAt) {
-        delete(c.entries, host)
-        return false
-    }
-    return true
-}
-
-// add 标记域名，返回是否为新标记（用于只记录一次日志）。
-func (c *badDomainCache) add(host string) bool {
-    c.Lock()
-    defer c.Unlock()
-    if c.entries == nil {
-        c.entries = make(map[string]time.Time)
-    }
-    now := time.Now()
-    if expireAt, ok := c.entries[host]; ok && now.Before(expireAt) {
-        return false
-    }
-    c.entries[host] = now.Add(badDomainTTL)
-    return true
-}
-
 type localProxyServer struct {
     remoteProxyAddr           *url.URL
     secretKey                 string
@@ -81,7 +41,6 @@ type localProxyServer struct {
     forceForwardToRemoteProxy bool
     client                    *http.Client
     dns                       dnsResovler
-    badDomains                badDomainCache
 }
 
 func (proxy *localProxyServer) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
@@ -89,12 +48,6 @@ func (proxy *localProxyServer) ServeHTTP(rw http.ResponseWriter, req *http.Reque
     host, port, _ := net.SplitHostPort(targetAddr)
 
     if proxy.forceForwardToRemoteProxy {
-        proxy.forwardToRemoteProxy(rw, req)
-        return
-    }
-
-    if proxy.badDomains.contains(host) {
-        log.Println(fmt.Sprintf("origin <-> local <-> remote <-> %s(bad domain)", host))
         proxy.forwardToRemoteProxy(rw, req)
         return
     }
@@ -107,14 +60,14 @@ func (proxy *localProxyServer) ServeHTTP(rw http.ResponseWriter, req *http.Reque
         }
     }
     if targetIP == nil {
-        http.Error(rw, fmt.Sprintf("lookup %s: no such host", host), http.StatusServiceUnavailable)
+        log.Println(fmt.Sprintf("resolve %s failed, forward to remote proxy", host))
+        proxy.forwardToRemoteProxy(rw, req)
         return
     }
 
-    req.URL.Host = targetIP.String() + ":" + port
     if proxy.chinaIPRangeDB.contains(targetIP) || privateIPRange.contains(targetIP) {
         log.Println(fmt.Sprintf("origin <-> local <-> %s(%s)", host, targetIP))
-        proxy.forwardToTarget(rw, req, targetAddr, host)
+        proxy.forwardToTarget(rw, req, net.JoinHostPort(targetIP.String(), port))
         return
     }
 
@@ -122,68 +75,26 @@ func (proxy *localProxyServer) ServeHTTP(rw http.ResponseWriter, req *http.Reque
     proxy.forwardToRemoteProxy(rw, req)
 }
 
-func (proxy *localProxyServer) forwardToTarget(rw http.ResponseWriter, req *http.Request, targetAddr string, host string) {
-    target, err := net.DialTimeout("tcp", targetAddr, directDialTimeout)
+func (proxy *localProxyServer) forwardToTarget(rw http.ResponseWriter, req *http.Request, dialAddr string) {
+    client, _, _ := rw.(http.Hijacker).Hijack()
+    target, err := net.Dial("tcp", dialAddr)
     if err != nil {
-        if proxy.badDomains.add(host) {
-            log.Println(fmt.Sprintf("direct dial %s failed: %v, mark domain and retry via remote proxy", targetAddr, err))
-        }
-        proxy.forwardToRemoteProxy(rw, req)
+        http.Error(rw, err.Error(), http.StatusServiceUnavailable)
         return
     }
-
-    client, _, _ := rw.(http.Hijacker).Hijack()
 
     if req.Method == http.MethodConnect {
         client.Write([]byte(fmt.Sprintf("%s 200 OK\r\n\r\n", req.Proto)))
-        proxy.transferConnect(client, target, host)
-        return
+    } else {
+        if v := req.Header.Get("Proxy-Connection"); v != "" {
+            req.Header.Del("Proxy-Connection")
+            req.Header.Set("Connection", v)
+        }
+        req.Write(target)
     }
-
-    if v := req.Header.Get("Proxy-Connection"); v != "" {
-        req.Header.Del("Proxy-Connection")
-        req.Header.Set("Connection", v)
-    }
-    req.Write(target)
 
     go transfer(client, target)
     transfer(target, client)
-}
-
-// transferConnect 转发 CONNECT 隧道，并在握手阶段检测对端是否无响应。
-func (proxy *localProxyServer) transferConnect(client net.Conn, target net.Conn, host string) {
-    defer client.Close()
-    defer target.Close()
-
-    buf := make([]byte, 32*1024)
-
-    // 先等客户端发出第一块数据（TLS ClientHello），服务端才会响应。
-    n, err := client.Read(buf)
-    if n > 0 {
-        if _, err = target.Write(buf[:n]); err != nil {
-            return
-        }
-    }
-    if err != nil {
-        return
-    }
-
-    target.SetReadDeadline(time.Now().Add(firstByteTimeout))
-    n, err = target.Read(buf)
-    if err != nil {
-        if proxy.badDomains.add(host) {
-            log.Println(fmt.Sprintf("direct handshake with %s failed: %v, mark domain, next connection will use remote proxy", host, err))
-        }
-        return
-    }
-    target.SetReadDeadline(time.Time{})
-
-    if _, err = client.Write(buf[:n]); err != nil {
-        return
-    }
-
-    go transfer(target, client)
-    transfer(client, target)
 }
 
 func (proxy *localProxyServer) forwardToRemoteProxy(rw http.ResponseWriter, req *http.Request) {
