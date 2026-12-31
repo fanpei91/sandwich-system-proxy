@@ -79,12 +79,14 @@ func (proxy *localProxyServer) ServeHTTP(rw http.ResponseWriter, req *http.Reque
 }
 
 func (proxy *localProxyServer) forwardToTarget(rw http.ResponseWriter, req *http.Request, dialAddr string) {
-    client, _, _ := rw.(http.Hijacker).Hijack()
     target, err := net.Dial("tcp", dialAddr)
     if err != nil {
+        log.Printf("dial %s for %s failed: %v", dialAddr, req.Host, err)
         http.Error(rw, err.Error(), http.StatusServiceUnavailable)
         return
     }
+
+    client, _, _ := rw.(http.Hijacker).Hijack()
 
     if req.Method == http.MethodConnect {
         client.Write([]byte(fmt.Sprintf("%s 200 OK\r\n\r\n", req.Proto)))
