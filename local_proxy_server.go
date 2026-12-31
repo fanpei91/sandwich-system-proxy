@@ -36,7 +36,10 @@ func nextIPDBRetryDelay(current time.Duration) time.Duration {
     if current == 0 {
         return ipDBRefreshRetryInterval
     }
-    return min(current*2, ipDBRefreshMaxRetryInterval)
+    if next := current * 2; next < ipDBRefreshMaxRetryInterval {
+        return next
+    }
+    return ipDBRefreshMaxRetryInterval
 }
 
 // badDomainCache 记录直连失败的域名。命中的域名不再做 IP 分流判断，直接交给远端代理，由远端解析 DNS。
