@@ -70,7 +70,7 @@ func (proxy *localProxyServer) ServeHTTP(rw http.ResponseWriter, req *http.Reque
 
     if proxy.chinaIPRangeDB.contains(targetIP) || privateIPRange.contains(targetIP) {
         log.Println(fmt.Sprintf("origin <-> local <-> %s(%s)", host, targetIP))
-        proxy.forwardToTarget(rw, req, net.JoinHostPort(targetIP.String(), port))
+        proxy.forwardToTarget(rw, req, host, targetIP, net.JoinHostPort(targetIP.String(), port))
         return
     }
 
@@ -78,10 +78,11 @@ func (proxy *localProxyServer) ServeHTTP(rw http.ResponseWriter, req *http.Reque
     proxy.forwardToRemoteProxy(rw, req)
 }
 
-func (proxy *localProxyServer) forwardToTarget(rw http.ResponseWriter, req *http.Request, dialAddr string) {
+func (proxy *localProxyServer) forwardToTarget(rw http.ResponseWriter, req *http.Request, host string, targetIP net.IP, dialAddr string) {
     target, err := net.Dial("tcp", dialAddr)
     if err != nil {
         log.Printf("dial %s for %s failed: %v", dialAddr, req.Host, err)
+        proxy.dns.invalidate(host, targetIP)
         http.Error(rw, err.Error(), http.StatusServiceUnavailable)
         return
     }

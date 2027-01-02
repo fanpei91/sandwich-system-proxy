@@ -36,6 +36,8 @@ type dnsResolver struct {
 
 type dnsResovler interface {
 	lookup(host string) (err error, ip net.IP, expriedAt time.Time)
+	// invalidate 删除 host 对应且解析结果为 ip 的缓存，ip 为 nil 时无条件删除。
+	invalidate(host string, ip net.IP)
 	name() string
 }
 
@@ -48,6 +50,8 @@ func (d *dnsOverHostsFile) lookup(host string) (err error, ip net.IP, expriedAt 
 	}
 	return nil, res[0].IP, time.Now()
 }
+func (d *dnsOverHostsFile) invalidate(host string, ip net.IP) {}
+
 func (d *dnsOverHostsFile) name() string {
 	return "dnsOverHostsFile"
 }
@@ -65,6 +69,8 @@ func (d *dnsOverUDP) lookup(host string) (err error, ip net.IP, expriedAt time.T
 
 	return nil, answers[0], expriedAt
 }
+
+func (d *dnsOverUDP) invalidate(host string, ip net.IP) {}
 
 func (d *dnsOverUDP) name() string {
 	return "dnsOverUDP"
@@ -140,6 +146,8 @@ func (d *dnsOverHTTPS) lookup(host string) (err error, ip net.IP, expriedAt time
 	return fmt.Errorf("no answer found"), nil, expriedAt
 }
 
+func (d *dnsOverHTTPS) invalidate(host string, ip net.IP) {}
+
 func (d *dnsOverHTTPS) name() string {
 	return "dnsOverHTTPS"
 }
@@ -195,6 +203,23 @@ func (d *cachedDNS) lookup(host string) (err error, ip net.IP, expriedAt time.Ti
 		return nil, answer.ip, answer.expiredAt
 	case <-timeout.C:
 		return fmt.Errorf("timeout"), nil, time.Now()
+	}
+}
+
+func (d *cachedDNS) invalidate(host string, ip net.IP) {
+	d.Lock()
+	defer d.Unlock()
+
+	cached, ok := d.cache.Get(host)
+	if !ok {
+		return
+	}
+	resolver := cached.(*dnsResolver)
+	if !resolver.finished {
+		return
+	}
+	if ip == nil || resolver.answer.ip.Equal(ip) {
+		d.cache.Remove(host)
 	}
 }
 
