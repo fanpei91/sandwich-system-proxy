@@ -273,7 +273,7 @@ func transfer(dst io.WriteCloser, src io.ReadCloser) {
 }
 
 func appendPort(host string, schema string) string {
-    if strings.Index(host, ":") < 0 || strings.HasSuffix(host, "]") {
+    if !strings.Contains(host, ":") || strings.HasSuffix(host, "]") {
         if schema == "https" {
             host += ":443"
         } else {
