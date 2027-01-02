@@ -63,18 +63,18 @@ func (proxy *localProxyServer) ServeHTTP(rw http.ResponseWriter, req *http.Reque
         }
     }
     if targetIP == nil {
-        log.Println(fmt.Sprintf("resolve %s failed, forward to remote proxy", host))
+        log.Printf("resolve %s failed, forward to remote proxy", host)
         proxy.forwardToRemoteProxy(rw, req)
         return
     }
 
     if proxy.chinaIPRangeDB.contains(targetIP) || privateIPRange.contains(targetIP) {
-        log.Println(fmt.Sprintf("origin <-> local <-> %s(%s)", host, targetIP))
+        log.Printf("origin <-> local <-> %s(%s)", host, targetIP)
         proxy.forwardToTarget(rw, req, host, targetIP, net.JoinHostPort(targetIP.String(), port))
         return
     }
 
-    log.Println(fmt.Sprintf("origin <-> local <-> remote <-> %s(%s)", host, targetIP))
+    log.Printf("origin <-> local <-> remote <-> %s(%s)", host, targetIP)
     proxy.forwardToRemoteProxy(rw, req)
 }
 
