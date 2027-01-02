@@ -90,7 +90,7 @@ func (proxy *localProxyServer) forwardToTarget(rw http.ResponseWriter, req *http
     client, _, _ := rw.(http.Hijacker).Hijack()
 
     if req.Method == http.MethodConnect {
-        client.Write([]byte(fmt.Sprintf("%s 200 OK\r\n\r\n", req.Proto)))
+        fmt.Fprintf(client, "%s 200 OK\r\n\r\n", req.Proto)
     } else {
         if v := req.Header.Get("Proxy-Connection"); v != "" {
             req.Header.Del("Proxy-Connection")
