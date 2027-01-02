@@ -99,12 +99,23 @@ func sendConnect(t *testing.T, proxyAddr, target string) string {
 }
 
 type fakeDNS struct {
-    ip  net.IP
-    err error
+    ip           net.IP
+    err          error
+    invalidated  chan string
+    invalidatedIP chan net.IP
 }
 
 func (f *fakeDNS) lookup(string) (error, net.IP, time.Time) {
     return f.err, f.ip, time.Now()
+}
+
+func (f *fakeDNS) invalidate(host string, ip net.IP) {
+    if f.invalidated != nil {
+        f.invalidated <- host
+    }
+    if f.invalidatedIP != nil {
+        f.invalidatedIP <- ip
+    }
 }
 
 func (f *fakeDNS) name() string {
@@ -151,6 +162,32 @@ func TestDirectForwardUsesResolvedIP(t *testing.T) {
     defer resp.Body.Close()
     require.Equal(t, http.StatusOK, resp.StatusCode)
     require.Equal(t, target, <-gotHost)
+}
+
+func TestDirectDialFailureInvalidatesDNSCache(t *testing.T) {
+    ln, err := net.Listen("tcp", "127.0.0.1:0")
+    require.NoError(t, err)
+    _, port, err := net.SplitHostPort(ln.Addr().String())
+    require.NoError(t, err)
+    ln.Close()
+
+    dns := &fakeDNS{
+        ip:            net.ParseIP("127.0.0.1"),
+        invalidated:   make(chan string, 1),
+        invalidatedIP: make(chan net.IP, 1),
+    }
+    local := &localProxyServer{
+        chinaIPRangeDB: &iPRangeDB{},
+        dns:            dns,
+    }
+
+    srv := httptest.NewServer(local)
+    defer srv.Close()
+
+    resp := sendConnect(t, srv.Listener.Addr().String(), "direct.example.test:"+port)
+    require.Contains(t, resp, "503")
+    require.Equal(t, "direct.example.test", <-dns.invalidated)
+    require.True(t, (<-dns.invalidatedIP).Equal(net.ParseIP("127.0.0.1")))
 }
 
 func TestRemoteProxyDialFailureReturns503(t *testing.T) {
